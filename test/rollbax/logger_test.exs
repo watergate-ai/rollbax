@@ -325,6 +325,62 @@ defmodule Rollbax.LoggerTest do
     end
   end
 
+  defmodule RaisingReporter do
+    def handle_event(_type, _event), do: raise("reporter bug with a secret")
+  end
+
+  defmodule ThrowingReporter do
+    def handle_event(_type, _event), do: throw(:oops)
+  end
+
+  defmodule BadReturnReporter do
+    def handle_event(_type, _event), do: {:ok, "not one of the three values"}
+  end
+
+  @failing_reporters [RaisingReporter, ThrowingReporter, BadReturnReporter]
+
+  @tag reporters: @failing_reporters ++ [Rollbax.Reporter.Standard]
+  test "a failing reporter is skipped, logged by kind only, and later reporters still run" do
+    log =
+      capture_log(fn ->
+        spawn(fn -> raise "oops" end)
+
+        data = assert_performed_request()["data"]
+        assert data["body"]["trace"]["exception"]["message"] == "oops"
+      end)
+
+    assert log =~ "reporter Rollbax.LoggerTest.RaisingReporter raised RuntimeError, skipping it"
+    assert log =~ "reporter Rollbax.LoggerTest.ThrowingReporter failed with throw, skipping it"
+
+    assert log =~
+             "reporter Rollbax.LoggerTest.BadReturnReporter returned an unexpected value, skipping it"
+
+    refute log =~ "secret"
+    assert Rollbax.Logger in :gen_event.which_handlers(:error_logger)
+  end
+
+  @tag reporters: @failing_reporters
+  test "the handler survives reporters that all fail and keeps handling events" do
+    capture_log(fn ->
+      spawn(fn -> raise "first" end)
+      refute_receive {:api_request, _body}
+      Process.sleep(100)
+      assert Rollbax.Logger in :gen_event.which_handlers(:error_logger)
+
+      Application.put_env(:rollbax, :reporters, [Rollbax.Reporter.Standard])
+    end)
+
+    :error_logger.delete_report_handler(Rollbax.Logger)
+    :error_logger.add_report_handler(Rollbax.Logger)
+
+    capture_log(fn ->
+      spawn(fn -> raise "second" end)
+
+      assert assert_performed_request()["data"]["body"]["trace"]["exception"]["message"] ==
+               "second"
+    end)
+  end
+
   test "when the endpoint is down, no logs are reported" do
     :ok = RollbarAPI.stop()
 

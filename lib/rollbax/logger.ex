@@ -49,6 +49,8 @@ defmodule Rollbax.Logger do
 
   @behaviour :gen_event
 
+  require Logger
+
   defstruct [:reporters]
 
   @doc false
@@ -92,7 +94,7 @@ defmodule Rollbax.Logger do
   end
 
   defp run_reporters([reporter | rest], level, event) do
-    case reporter.handle_event(level, event) do
+    case call_reporter(reporter, level, event) do
       %Rollbax.Exception{} = exception ->
         Rollbax.report_exception(exception)
 
@@ -109,5 +111,32 @@ defmodule Rollbax.Logger do
   # messages (so that it will have Elixir syntax when reported).
   defp run_reporters([], _level, _event) do
     :ok
+  end
+
+  # Reporters are user code running inside the :error_logger handler: if one raises, or returns
+  # something other than the three documented values, :error_logger would remove this handler
+  # and no crash would be reported for the rest of the VM's life. Such a reporter is skipped
+  # instead, as if it had returned `:next`. Only its name and the kind of failure are logged.
+  defp call_reporter(reporter, level, event) do
+    case reporter.handle_event(level, event) do
+      %Rollbax.Exception{} = exception ->
+        exception
+
+      result when result in [:next, :ignore] ->
+        result
+
+      _other ->
+        log_reporter_failure(reporter, "returned an unexpected value")
+        :next
+    end
+  rescue
+    exception -> log_reporter_failure(reporter, "raised #{inspect(exception.__struct__)}")
+  catch
+    kind, _reason -> log_reporter_failure(reporter, "failed with #{kind}")
+  end
+
+  defp log_reporter_failure(reporter, what) do
+    Logger.error("(Rollbax) reporter #{inspect(reporter)} #{what}, skipping it", rollbax: false)
+    :next
   end
 end
