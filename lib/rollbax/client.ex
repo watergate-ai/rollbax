@@ -4,8 +4,10 @@ defmodule Rollbax.Client do
   # This GenServer keeps a pre-built bare-bones version of an exception (a
   # "draft") to be reported to Rollbar, which is then filled with the data
   # related to each specific exception when such exception is being
-  # reported. This GenServer is also responsible for actually sending data to
-  # the Rollbar API and receiving responses from said API.
+  # reported. This GenServer also owns the Rollbar API conversation, but the
+  # requests themselves run in short-lived tasks: hackney connects and sends
+  # synchronously in the calling process, which would otherwise block this
+  # GenServer for the connect/checkout timeout whenever the API is slow or down.
 
   use GenServer
 
@@ -17,9 +19,24 @@ defmodule Rollbax.Client do
   @hackney_pool __MODULE__
   @headers [{"content-type", "application/json"}]
 
+  # Requests in flight at once. Reports beyond that are dropped, so an error storm during an
+  # outage cannot grow memory without bound.
+  @max_in_flight 200
+
+  # A task gives up on a response that has not completed within this time.
+  @response_timeout 30_000
+
   ## GenServer state
 
-  defstruct [:draft, :url, :enabled, :hackney_opts, hackney_responses: %{}, rate_limited?: false]
+  defstruct [
+    :draft,
+    :url,
+    :enabled,
+    :hackney_opts,
+    :task_supervisor,
+    dropped: 0,
+    rate_limited?: false
+  ]
 
   ## Public API
 
@@ -64,7 +81,8 @@ defmodule Rollbax.Client do
   def init(state) do
     Logger.metadata(rollbax: false)
     :ok = :hackney_pool.start_pool(@hackney_pool, max_connections: 20)
-    {:ok, state}
+    {:ok, task_supervisor} = Task.Supervisor.start_link(max_children: @max_in_flight)
+    {:ok, %{state | task_supervisor: task_supervisor}}
   end
 
   def terminate(_reason, _state) do
@@ -88,30 +106,23 @@ defmodule Rollbax.Client do
   def handle_cast({:emit, event}, %{enabled: true} = state) do
     case compose_json(state.draft, event) do
       {:ok, payload} ->
-        case :hackney.post(state.url, @headers, payload, state.hackney_opts) do
-          {:ok, _ref} ->
-            :ok
-
-          {:error, reason} ->
-            Logger.error("(Rollbax) connection error: #{inspect(reason)}")
-        end
+        {:noreply, send_report(state, payload)}
 
       {:error, exception} ->
-        Logger.error([
-          "(Rollbax) failed to encode report below ",
-          "for reason: ",
-          Exception.message(exception),
-          ?\n,
-          event_to_chardata(event)
-        ])
-    end
+        # Only the kind of failure and of report: the report itself carries application data.
+        {level, _timestamp, body, _custom, _occurrence_data} = event
 
-    {:noreply, state}
+        Logger.error(
+          "(Rollbax) failed to encode report " <>
+            "(#{inspect(exception.__struct__)}, level: #{level}, body keys: #{body_keys(body)})"
+        )
+
+        {:noreply, state}
+    end
   end
 
-  def handle_info({:hackney_response, ref, response}, state) do
-    new_state = handle_hackney_response(ref, response, state)
-    {:noreply, new_state}
+  def handle_info({:report_result, result}, state) do
+    {:noreply, handle_report_result(result, state)}
   end
 
   def handle_info(:lift_rate_limiting, state) do
@@ -131,6 +142,8 @@ defmodule Rollbax.Client do
     |> Jason.encode_to_iodata()
   end
 
+  defp body_keys(body), do: body |> Map.keys() |> Enum.map_join(", ", &to_string/1)
+
   defp event_to_chardata({level, timestamp, body, custom, occurrence_data}) do
     [
       inspect(body),
@@ -145,9 +158,103 @@ defmodule Rollbax.Client do
     ]
   end
 
-  defp handle_hackney_response(ref, :done, %{hackney_responses: responses} = state) do
-    {_code, body} = Map.fetch!(responses, ref)
+  defp send_report(state, payload) do
+    client = self()
 
+    task = fn -> post_report(client, state.url, payload, state.hackney_opts) end
+
+    case Task.Supervisor.start_child(state.task_supervisor, task) do
+      {:ok, _pid} ->
+        state
+
+      {:error, :max_children} ->
+        dropped = state.dropped + 1
+
+        # Logged on the first drop and then every hundredth, not once per report.
+        if dropped == 1 or rem(dropped, 100) == 0 do
+          Logger.error("(Rollbax) too many requests in flight, dropped #{dropped} report(s)")
+        end
+
+        %{state | dropped: dropped}
+    end
+  end
+
+  # Runs in a task: the hackney request is owned by the process that makes it, so this process
+  # stays alive until the streamed response is complete and then hands the result to the client.
+  defp post_report(client, url, payload, hackney_opts) do
+    # Like the client itself: whatever this task logs or crashes with must not be reported
+    # back through Rollbax.
+    Logger.metadata(rollbax: false)
+
+    result =
+      case :hackney.post(url, @headers, payload, hackney_opts) do
+        {:ok, ref} -> collect_response(ref, {nil, [], []})
+        {:error, reason} -> {:error, reason}
+      end
+
+    send(client, {:report_result, result})
+  rescue
+    # A crash here would be a crash report, which Rollbax would try to report again. Only the
+    # kind of failure is passed on: the exception can carry the URL or the payload.
+    exception -> send(client, {:report_result, {:error, {:request_failed, exception.__struct__}}})
+  catch
+    kind, _reason -> send(client, {:report_result, {:error, {:request_failed, kind}}})
+  end
+
+  defp collect_response(ref, {status, headers, body} = acc) do
+    receive do
+      {:hackney_response, ^ref, {:status, code, description}} ->
+        collect_response(ref, {{code, description}, headers, body})
+
+      {:hackney_response, ^ref, {:headers, new_headers}} ->
+        collect_response(ref, {status, new_headers, body})
+
+      {:hackney_response, ^ref, :done} ->
+        {:ok, status, headers, IO.iodata_to_binary(Enum.reverse(body))}
+
+      {:hackney_response, ^ref, {:error, reason}} ->
+        {:error, reason}
+
+      {:hackney_response, ^ref, chunk} when is_binary(chunk) ->
+        collect_response(ref, {status, headers, [chunk | body]})
+
+      {:hackney_response, ^ref, _other} ->
+        collect_response(ref, acc)
+    after
+      @response_timeout ->
+        :hackney.close(ref)
+        {:error, :timeout}
+    end
+  end
+
+  defp handle_report_result({:error, reason}, state) do
+    Logger.error("(Rollbax) connection error: #{inspect(reason)}")
+    state
+  end
+
+  defp handle_report_result({:ok, status, headers, body}, state) do
+    case status do
+      {code, description} when code != 200 ->
+        Logger.error("(Rollbax) unexpected API status: #{code}/#{description}")
+
+      _ ->
+        :ok
+    end
+
+    log_response_body(body)
+    Logger.debug("(Rollbax) API headers: #{inspect(headers)}")
+
+    # It is possible that we receive multiple rate limited responses.
+    # Ideally, we should schedule rate limit lifting only once.
+    with {429, _description} <- status,
+         :ok <- schedule_rate_limit_lifting(headers) do
+      %{state | rate_limited?: true}
+    else
+      _other -> state
+    end
+  end
+
+  defp log_response_body(body) do
     case Jason.decode(body) do
       {:ok, %{"err" => 1, "message" => message}} when is_binary(message) ->
         Logger.error("(Rollbax) API returned an error: #{inspect(message)}")
@@ -158,48 +265,6 @@ defmodule Rollbax.Client do
       {:error, _} ->
         Logger.error("(Rollbax) API returned malformed JSON: #{inspect(body)}")
     end
-
-    %{state | hackney_responses: Map.delete(responses, ref)}
-  end
-
-  defp handle_hackney_response(
-         ref,
-         {:status, code, description},
-         %{hackney_responses: responses} = state
-       ) do
-    if code != 200 do
-      Logger.error("(Rollbax) unexpected API status: #{code}/#{description}")
-    end
-
-    %{state | hackney_responses: Map.put(responses, ref, {code, []})}
-  end
-
-  defp handle_hackney_response(ref, {:headers, headers}, %{hackney_responses: responses} = state) do
-    Logger.debug("(Rollbax) API headers: #{inspect(headers)}")
-
-    # It is possible that we receive multiple rate limited responses.
-    # Ideally, we should schedule rate limit lifting only once.
-    with %{^ref => {429, _body}} <- responses,
-         :ok <- schedule_rate_limit_lifting(headers) do
-      %{state | rate_limited?: true}
-    else
-      _other -> state
-    end
-  end
-
-  defp handle_hackney_response(ref, body_chunk, %{hackney_responses: responses} = state)
-       when is_binary(body_chunk) do
-    responses =
-      Map.update!(responses, ref, fn {code, body} ->
-        {code, [body | body_chunk]}
-      end)
-
-    %{state | hackney_responses: responses}
-  end
-
-  defp handle_hackney_response(ref, {:error, reason}, %{hackney_responses: responses} = state) do
-    Logger.error("(Rollbax) connection error: #{inspect(reason)}")
-    %{state | hackney_responses: Map.delete(responses, ref)}
   end
 
   defp schedule_rate_limit_lifting(headers) do

@@ -6,19 +6,22 @@ on:
       - master
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   format:
     name: Code linting
-    runs-on: ubuntu-18.04
+    runs-on: ubuntu-22.04
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Elixir environment
-        uses: erlef/setup-elixir@v1
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
         with:
-          otp-version: 21.3
-          elixir-version: 1.8
+          otp-version: "25.3"
+          elixir-version: "1.14"
 
       - run: mix deps.get
 
@@ -30,24 +33,24 @@ jobs:
 
   test:
     name: Test suite
-    runs-on: ubuntu-16.04
+    runs-on: ubuntu-22.04
 
+    # Older toolchains than this have no builds for the hosted runners. Newer ones (OTP 27) no
+    # longer deliver the error_logger reports that test/rollbax/logger_test.exs relies on.
     strategy:
       matrix:
         versions:
-          - otp: 18.3
-            elixir: 1.5
-          - otp: 21.3
-            elixir: 1.8
+          - otp: "25.3"
+            elixir: "1.14"
 
     env:
       MIX_ENV: test
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Elixir environment
-        uses: erlef/setup-elixir@v1
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
         with:
           elixir-version: ${{ matrix.versions.elixir }}
           otp-version: ${{ matrix.versions.otp }}

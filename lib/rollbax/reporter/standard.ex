@@ -6,13 +6,23 @@ defmodule Rollbax.Reporter.Standard do
 
   @behaviour Rollbax.Reporter
 
-  def handle_event(:error, {_pid, format, data}) do
-    handle_error_format(format, data)
+  # Since OTP 24 some errors, e.g. the crash of an unsupervised Task, are delivered with the
+  # `:error_msg` tag instead of `:error`; the payload is the same.
+  def handle_event(tag, {pid, format, data}) when tag in [:error, :error_msg] do
+    handle_error_format(format, task_data(pid, format, data))
   end
 
   def handle_event(_type, _event) do
     :next
   end
+
+  # Some Elixir versions (1.14, for one) pass a task's log arguments as [starter, task, ...]
+  # although the message reads "Task ~p ... Started from ~p". The process that logs the crash
+  # is the task itself, so the arguments are put in the order the message states.
+  defp task_data(pid, '** Task ' ++ _, [starter, pid | rest]) when starter != pid,
+    do: [pid, starter | rest]
+
+  defp task_data(_pid, _format, data), do: data
 
   # Errors in a GenServer.
   defp handle_error_format('** Generic server ' ++ _, [name, last_message, state, reason]) do
