@@ -359,6 +359,20 @@ defmodule Rollbax.LoggerTest do
     assert Rollbax.Logger in :gen_event.which_handlers(:error_logger)
   end
 
+  @tag reporters: [RaisingReporter, BadReturnReporter, Rollbax.Reporter.Standard]
+  test "a reporter that fails on every event is logged once per kind of failure" do
+    log =
+      capture_log(fn ->
+        for n <- 1..4 do
+          spawn(fn -> raise "oops #{n}" end)
+          assert_performed_request()
+        end
+      end)
+
+    assert count(log, "RaisingReporter raised RuntimeError") == 1
+    assert count(log, "BadReturnReporter returned an unexpected value") == 1
+  end
+
   @tag reporters: @failing_reporters
   test "the handler survives reporters that all fail and keeps handling events" do
     capture_log(fn ->
@@ -397,6 +411,8 @@ defmodule Rollbax.LoggerTest do
       refute_receive {:api_request, _body}
     end)
   end
+
+  defp count(log, text), do: length(String.split(log, text)) - 1
 
   defp find_frames_for_current_file(frames) do
     current_file = Path.relative_to_cwd(__ENV__.file)
