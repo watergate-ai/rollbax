@@ -186,13 +186,19 @@ defmodule Rollbax.Client do
     # back through Rollbax.
     Logger.metadata(rollbax: false)
 
-    case :hackney.post(url, @headers, payload, hackney_opts) do
-      {:ok, ref} ->
-        send(client, {:report_result, collect_response(ref, {nil, [], []})})
+    result =
+      case :hackney.post(url, @headers, payload, hackney_opts) do
+        {:ok, ref} -> collect_response(ref, {nil, [], []})
+        {:error, reason} -> {:error, reason}
+      end
 
-      {:error, reason} ->
-        send(client, {:report_result, {:error, reason}})
-    end
+    send(client, {:report_result, result})
+  rescue
+    # A crash here would be a crash report, which Rollbax would try to report again. Only the
+    # kind of failure is passed on: the exception can carry the URL or the payload.
+    exception -> send(client, {:report_result, {:error, {:request_failed, exception.__struct__}}})
+  catch
+    kind, _reason -> send(client, {:report_result, {:error, {:request_failed, kind}}})
   end
 
   defp collect_response(ref, {status, headers, body} = acc) do
