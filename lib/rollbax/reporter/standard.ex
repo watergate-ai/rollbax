@@ -10,6 +10,12 @@ defmodule Rollbax.Reporter.Standard do
     handle_error_format(format, data)
   end
 
+  # Since OTP 24 some errors, e.g. the crash of an unsupervised Task, are delivered with the
+  # `:error_msg` tag instead of `:error`; the payload is the same.
+  def handle_event(:error_msg, {_pid, format, data}) do
+    handle_error_format(format, data)
+  end
+
   def handle_event(_type, _event) do
     :next
   end
