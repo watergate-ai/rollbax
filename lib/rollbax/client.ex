@@ -109,13 +109,13 @@ defmodule Rollbax.Client do
         {:noreply, send_report(state, payload)}
 
       {:error, exception} ->
-        Logger.error([
-          "(Rollbax) failed to encode report below ",
-          "for reason: ",
-          Exception.message(exception),
-          ?\n,
-          event_to_chardata(event)
-        ])
+        # Only the kind of failure and of report: the report itself carries application data.
+        {level, _timestamp, body, _custom, _occurrence_data} = event
+
+        Logger.error(
+          "(Rollbax) failed to encode report " <>
+            "(#{inspect(exception.__struct__)}, level: #{level}, body keys: #{body_keys(body)})"
+        )
 
         {:noreply, state}
     end
@@ -141,6 +141,8 @@ defmodule Rollbax.Client do
     |> Item.compose(event)
     |> Jason.encode_to_iodata()
   end
+
+  defp body_keys(body), do: body |> Map.keys() |> Enum.map_join(", ", &to_string/1)
 
   defp event_to_chardata({level, timestamp, body, custom, occurrence_data}) do
     [
