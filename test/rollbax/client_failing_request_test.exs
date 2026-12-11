@@ -13,8 +13,7 @@ defmodule Rollbax.ClientFailingRequestTest do
     handler_id = :"collector_#{System.unique_integer([:positive])}"
     test_pid = self()
 
-    :ok =
-      :logger.add_handler(handler_id, __MODULE__.Collector, %{config: %{pid: test_pid}})
+    :ok = :logger.add_handler(handler_id, __MODULE__.Collector, %{config: %{pid: test_pid}})
 
     on_exit(fn -> :logger.remove_handler(handler_id) end)
 
