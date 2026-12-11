@@ -180,6 +180,10 @@ defmodule Rollbax.Client do
   # Runs in a task: the hackney request is owned by the process that makes it, so this process
   # stays alive until the streamed response is complete and then hands the result to the client.
   defp post_report(client, url, payload, hackney_opts) do
+    # Like the client itself: whatever this task logs or crashes with must not be reported
+    # back through Rollbax.
+    Logger.metadata(rollbax: false)
+
     case :hackney.post(url, @headers, payload, hackney_opts) do
       {:ok, ref} ->
         send(client, {:report_result, collect_response(ref, {nil, [], []})})
