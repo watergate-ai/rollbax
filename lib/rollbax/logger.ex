@@ -49,7 +49,9 @@ defmodule Rollbax.Logger do
 
   @behaviour :gen_event
 
-  defstruct [:reporters]
+  require Logger
+
+  defstruct [:reporters, failed: MapSet.new()]
 
   @doc false
   def init(_args) do
@@ -66,9 +68,8 @@ defmodule Rollbax.Logger do
     {:ok, state}
   end
 
-  def handle_event({level, _gl, event}, %__MODULE__{reporters: reporters} = state) do
-    :ok = run_reporters(reporters, level, event)
-    {:ok, state}
+  def handle_event({level, _gl, event}, %__MODULE__{reporters: reporters, failed: failed} = state) do
+    {:ok, %{state | failed: run_reporters(reporters, level, event, failed)}}
   end
 
   @doc false
@@ -91,23 +92,62 @@ defmodule Rollbax.Logger do
     {:ok, state}
   end
 
-  defp run_reporters([reporter | rest], level, event) do
-    case reporter.handle_event(level, event) do
+  # Returns the set of reporter failures that were already logged.
+  defp run_reporters([reporter | rest], level, event, failed) do
+    case call_reporter(reporter, level, event) do
       %Rollbax.Exception{} = exception ->
         Rollbax.report_exception(exception)
+        failed
 
       :next ->
-        run_reporters(rest, level, event)
+        run_reporters(rest, level, event, failed)
 
       :ignore ->
-        :ok
+        failed
+
+      {:failed, what} ->
+        failed = log_reporter_failure_once(failed, reporter, what)
+        run_reporters(rest, level, event, failed)
     end
   end
 
   # If no reporter ignored or reported this event, then we're gonna report this
   # as a Rollbar "message" with the same logic that Logger uses to translate
   # messages (so that it will have Elixir syntax when reported).
-  defp run_reporters([], _level, _event) do
-    :ok
+  defp run_reporters([], _level, _event, failed) do
+    failed
+  end
+
+  # Reporters are user code running inside the :error_logger handler: if one raises, or returns
+  # something other than the three documented values, :error_logger would remove this handler
+  # and no crash would be reported for the rest of the VM's life. Such a reporter is skipped
+  # instead, as if it had returned `:next`. Only its name and the kind of failure are logged.
+  defp call_reporter(reporter, level, event) do
+    case reporter.handle_event(level, event) do
+      %Rollbax.Exception{} = exception ->
+        exception
+
+      result when result in [:next, :ignore] ->
+        result
+
+      _other ->
+        {:failed, "returned an unexpected value"}
+    end
+  rescue
+    exception -> {:failed, "raised #{inspect(exception.__struct__)}"}
+  catch
+    kind, _reason -> {:failed, "failed with #{kind}"}
+  end
+
+  # Logging happens inside the handler, and Rollbax.Logger does not look at `rollbax: false`: a
+  # reporter that fails on every event must not be able to flood the log, or to feed itself with
+  # the events its own log lines produce. Each kind of failure is logged once per handler.
+  defp log_reporter_failure_once(failed, reporter, what) do
+    if MapSet.member?(failed, {reporter, what}) do
+      failed
+    else
+      Logger.error("(Rollbax) reporter #{inspect(reporter)} #{what}, skipping it", rollbax: false)
+      MapSet.put(failed, {reporter, what})
+    end
   end
 end

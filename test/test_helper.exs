@@ -31,6 +31,14 @@ defmodule ExUnit.RollbaxCase do
   def ensure_rollbax_client_down(pid) do
     ref = Process.monitor(pid)
 
+    # On current ExUnit the setup_all process outlives its on_exit callbacks, so the linked
+    # client is not taken down with it and has to be stopped here.
+    try do
+      GenServer.stop(pid)
+    catch
+      :exit, _ -> :ok
+    end
+
     receive do
       {:DOWN, ^ref, _, _, _} -> :ok
     end

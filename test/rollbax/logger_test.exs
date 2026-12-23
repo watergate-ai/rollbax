@@ -325,6 +325,76 @@ defmodule Rollbax.LoggerTest do
     end
   end
 
+  defmodule RaisingReporter do
+    def handle_event(_type, _event), do: raise("reporter bug with a secret")
+  end
+
+  defmodule ThrowingReporter do
+    def handle_event(_type, _event), do: throw(:oops)
+  end
+
+  defmodule BadReturnReporter do
+    def handle_event(_type, _event), do: {:ok, "not one of the three values"}
+  end
+
+  @failing_reporters [RaisingReporter, ThrowingReporter, BadReturnReporter]
+
+  @tag reporters: @failing_reporters ++ [Rollbax.Reporter.Standard]
+  test "a failing reporter is skipped, logged by kind only, and later reporters still run" do
+    log =
+      capture_log(fn ->
+        spawn(fn -> raise "oops" end)
+
+        data = assert_performed_request()["data"]
+        assert data["body"]["trace"]["exception"]["message"] == "oops"
+      end)
+
+    assert log =~ "reporter Rollbax.LoggerTest.RaisingReporter raised RuntimeError, skipping it"
+    assert log =~ "reporter Rollbax.LoggerTest.ThrowingReporter failed with throw, skipping it"
+
+    assert log =~
+             "reporter Rollbax.LoggerTest.BadReturnReporter returned an unexpected value, skipping it"
+
+    refute log =~ "secret"
+    assert Rollbax.Logger in :gen_event.which_handlers(:error_logger)
+  end
+
+  @tag reporters: [RaisingReporter, BadReturnReporter, Rollbax.Reporter.Standard]
+  test "a reporter that fails on every event is logged once per kind of failure" do
+    log =
+      capture_log(fn ->
+        for n <- 1..4 do
+          spawn(fn -> raise "oops #{n}" end)
+          assert_performed_request()
+        end
+      end)
+
+    assert count(log, "RaisingReporter raised RuntimeError") == 1
+    assert count(log, "BadReturnReporter returned an unexpected value") == 1
+  end
+
+  @tag reporters: @failing_reporters
+  test "the handler survives reporters that all fail and keeps handling events" do
+    capture_log(fn ->
+      spawn(fn -> raise "first" end)
+      refute_receive {:api_request, _body}
+      Process.sleep(100)
+      assert Rollbax.Logger in :gen_event.which_handlers(:error_logger)
+
+      Application.put_env(:rollbax, :reporters, [Rollbax.Reporter.Standard])
+    end)
+
+    :error_logger.delete_report_handler(Rollbax.Logger)
+    :error_logger.add_report_handler(Rollbax.Logger)
+
+    capture_log(fn ->
+      spawn(fn -> raise "second" end)
+
+      assert assert_performed_request()["data"]["body"]["trace"]["exception"]["message"] ==
+               "second"
+    end)
+  end
+
   test "when the endpoint is down, no logs are reported" do
     :ok = RollbarAPI.stop()
 
@@ -341,6 +411,8 @@ defmodule Rollbax.LoggerTest do
       refute_receive {:api_request, _body}
     end)
   end
+
+  defp count(log, text), do: length(String.split(log, text)) - 1
 
   defp find_frames_for_current_file(frames) do
     current_file = Path.relative_to_cwd(__ENV__.file)

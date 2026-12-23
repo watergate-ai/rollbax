@@ -52,11 +52,12 @@ defmodule Rollbax.Item do
     %{
       "trace" => %{
         "frames" => stacktrace_to_frames(stacktrace),
-        "exception" => %{
-          "class" => class,
-          "message" => message,
-        }
-        |> put_if_present("description", description)
+        "exception" =>
+          %{
+            "class" => class,
+            "message" => message
+          }
+          |> put_if_present("description", description)
       }
     }
   end

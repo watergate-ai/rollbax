@@ -125,14 +125,13 @@ defmodule Rollbax.ClientTest do
         refute_receive {:api_request, _body}
       end)
 
-    assert log =~ "[error] (Rollbax) failed to encode report below for reason: invalid byte 0xD0"
+    assert log =~
+             "[error] (Rollbax) failed to encode report " <>
+               "(Jason.EncodeError, level: error, body keys: message)"
 
-    assert log =~ ~r"""
-           %{"message" => %{"body" => <<208>>}}
-           Level: error
-           Timestamp: \d+
-           Custom data: %{}
-           Occurrence data: %{}
-           """
+    # Neither the invalid value nor the exception message (which repeats it) is logged.
+    refute log =~ "<<208>>"
+    refute log =~ "0xD0"
+    refute log =~ "Timestamp"
   end
 end
